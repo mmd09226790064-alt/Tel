@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 from flask import Flask, jsonify, make_response, request
 from telethon import TelegramClient, events, functions
 from telethon.errors import (
+    AuthKeyNotRegisteredError,
     AuthKeyUnregisteredError,
     FloodWaitError,
     InviteHashExpiredError,
@@ -61,6 +62,15 @@ STATE_DIR = _resolve_state_dir()
 SESSIONS_FILE = os.path.join(STATE_DIR, "tg_accounts.json")
 STATE_FILE = os.path.join(STATE_DIR, "tg_state.json")
 USERBOT_FILE = os.path.join(STATE_DIR, "userbot_state.json")
+
+INVALID_KEY_PHRASES = (
+    "the key is not registered in the system",
+    "auth key unregistered",
+    "auth_key_unregistered",
+    "session_revoked",
+    "user_deactivated",
+    "session expired",
+)
 
 app = Flask(__name__)
 
@@ -172,6 +182,13 @@ def add_log(msg: str) -> None:
     server_logs.append(str(msg))
     if len(server_logs) > 150:
         del server_logs[: len(server_logs) - 150]
+
+
+def _is_unregistered_key_error(err: Exception) -> bool:
+    if isinstance(err, (AuthKeyUnregisteredError, AuthKeyNotRegisteredError, UserDeactivatedError)):
+        return True
+    txt = str(err or "").lower()
+    return any(p in txt for p in INVALID_KEY_PHRASES)
 
 
 def _write_json_atomic(path: str, payload) -> None:
@@ -334,7 +351,6 @@ def save_accounts_disk() -> None:
                 "kicked": bool(a.get("kicked", False)),
             }
             for a in accounts
-            if a.get("session")
         ],
     }
     _write_json_atomic(SESSIONS_FILE, data)
@@ -346,15 +362,17 @@ def load_accounts_disk() -> None:
     if isinstance(d, dict):
         active_acc_key = norm_key(d.get("active_acc_key") or "")
         for item in d.get("accounts") or []:
-            if isinstance(item, dict) and item.get("session"):
+            if isinstance(item, dict):
                 k = norm_key(item.get("key") or item.get("phone") or "")
+                sess = str(item.get("session") or "")
+                kicked = bool(item.get("kicked", False)) or (not sess)
                 if k and not any(x.get("key") == k for x in accounts):
                     accounts.append({
                         "key": k,
                         "phone": str(item.get("phone") or k),
                         "name": str(item.get("name") or item.get("phone") or k),
-                        "session": str(item.get("session") or ""),
-                        "kicked": bool(item.get("kicked", False)),
+                        "session": sess,
+                        "kicked": kicked,
                     })
     if not active_acc_key and accounts:
         active_acc_key = accounts[0]["key"]
@@ -1020,11 +1038,23 @@ async def attach_event_handlers(c: TelegramClient, acc_key: str):
             return
 
 
+async def _disconnect_client_safe(c: TelegramClient):
+    if c is None:
+        return
+    try:
+        if c.is_connected():
+            await asyncio.wait_for(c.disconnect(), timeout=4)
+    except Exception:
+        pass
+
+
 def _mark_kicked(acc_key: str, reason: str):
     for a in accounts:
         if a.get("key") == acc_key:
             a["kicked"] = True
+            a["session"] = ""
     clients.pop(acc_key, None)
+    pending_auth.pop(acc_key, None)
     hooked_clients.discard(acc_key)
     save_accounts_disk()
     add_log(f"Account kicked/logged out ({acc_key}): {reason}")
@@ -1036,21 +1066,23 @@ async def get_or_connect_client(acc_key: str, session_str: str = "", force_recon
     if cur is not None and not force_reconnect:
         try:
             if not cur.is_connected():
-                await cur.connect()
+                await asyncio.wait_for(cur.connect(), timeout=12)
             await attach_event_handlers(cur, acc_key)
             return cur
         except Exception as e:
+            if _is_unregistered_key_error(e):
+                _mark_kicked(acc_key, str(e))
+                raise
             add_log(f"Reconnect check failed on {acc_key}: {e}")
+            force_reconnect = True
 
     if cur is not None:
-        try:
-            await cur.disconnect()
-        except Exception:
-            pass
+        await _disconnect_client_safe(cur)
+        clients.pop(acc_key, None)
         hooked_clients.discard(acc_key)
 
     c = build_tg_client(session_str)
-    await c.connect()
+    await asyncio.wait_for(c.connect(), timeout=12)
     await attach_event_handlers(c, acc_key)
     clients[acc_key] = c
     return c
@@ -1067,21 +1099,21 @@ async def is_acc_logged_in(acc_key: str) -> bool:
         return False
     try:
         c = await get_or_connect_client(acc_key, sess)
-        ok = bool(await c.is_user_authorized())
+        ok = bool(await asyncio.wait_for(c.is_user_authorized(), timeout=10))
         if ok:
             acc_obj["kicked"] = False
             if not acc_obj.get("name") or acc_obj.get("name") == acc_obj.get("phone"):
-                me = await c.get_me()
+                me = await asyncio.wait_for(c.get_me(), timeout=10)
                 if me:
                     acc_obj["name"] = f"{me.first_name or ''} {me.last_name or ''}".strip() or acc_obj.get("phone") or acc_key
                     save_accounts_disk()
         else:
             _mark_kicked(acc_key, "session not authorized")
         return ok
-    except (AuthKeyUnregisteredError, UserDeactivatedError) as ke:
-        _mark_kicked(acc_key, str(ke))
-        return False
     except Exception as e:
+        if _is_unregistered_key_error(e):
+            _mark_kicked(acc_key, str(e))
+            return False
         add_log(f"Auth check error on {acc_key}: {e}")
         return False
 
@@ -1119,12 +1151,14 @@ async def keep_accounts_alive_loop():
                         await get_or_connect_client(k, sess, force_reconnect=True)
                         add_log(f"Auto-reconnected account {acc_label(k)}")
                     except Exception as e:
-                        add_log(f"Auto-reconnect failed for {acc_label(k)}: {e}")
+                        if not _is_unregistered_key_error(e):
+                            add_log(f"Auto-reconnect failed for {acc_label(k)}: {e}")
                 elif needs_ping:
                     try:
-                        await c(UpdateStatusRequest(offline=False))
-                    except Exception:
-                        pass
+                        await asyncio.wait_for(c(UpdateStatusRequest(offline=False)), timeout=8)
+                    except Exception as pe:
+                        if _is_unregistered_key_error(pe):
+                            _mark_kicked(k, str(pe))
 
             for j in list(jobs):
                 if j.get("running"):
@@ -1143,21 +1177,24 @@ async def restore_all_sessions():
     for a in list(accounts):
         k = a.get("key", "")
         sess = (a.get("session") or "").strip()
+        if a.get("kicked"):
+            continue
         if k and sess:
             try:
                 c = await get_or_connect_client(k, sess, force_reconnect=True)
-                if await c.is_user_authorized():
-                    me = await c.get_me()
+                if await asyncio.wait_for(c.is_user_authorized(), timeout=10):
+                    me = await asyncio.wait_for(c.get_me(), timeout=10)
                     if me:
                         a["name"] = f"{me.first_name or ''} {me.last_name or ''}".strip() or a.get("phone") or k
                     a["kicked"] = False
                     add_log(f"Restored account: {a.get('name')} ({a.get('phone')})")
                 else:
                     _mark_kicked(k, "unauthorized on restore")
-            except (AuthKeyUnregisteredError, UserDeactivatedError) as ke:
-                _mark_kicked(k, str(ke))
             except Exception as e:
-                add_log(f"Restore failed for {k}: {e}")
+                if _is_unregistered_key_error(e):
+                    _mark_kicked(k, str(e))
+                else:
+                    add_log(f"Restore failed for {k}: {e}")
 
     save_accounts_disk()
     save_state_disk()
@@ -1189,6 +1226,15 @@ async def do_send_code(raw_phone: str):
     auth_status = f"در حال ارسال کد به {phone}..."
     add_log(auth_status)
 
+    prev_pend = pending_auth.pop(acc_key, None)
+    if prev_pend and prev_pend.get("client"):
+        await _disconnect_client_safe(prev_pend["client"])
+
+    prev_client = clients.pop(acc_key, None)
+    hooked_clients.discard(acc_key)
+    if prev_client:
+        await _disconnect_client_safe(prev_client)
+
     acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
     if not acc_obj:
         acc_obj = {
@@ -1201,14 +1247,15 @@ async def do_send_code(raw_phone: str):
         accounts.append(acc_obj)
     else:
         acc_obj["phone"] = phone
+        acc_obj["session"] = ""
         acc_obj["kicked"] = False
 
     save_accounts_disk()
 
     try:
         c = build_tg_client("")
-        await c.connect()
-        sent = await c.send_code_request(phone)
+        await asyncio.wait_for(c.connect(), timeout=12)
+        sent = await asyncio.wait_for(c.send_code_request(phone), timeout=15)
         code_type = type(getattr(sent, "type", None)).__name__
         pending_auth[acc_key] = {
             "phone": phone,
@@ -1257,23 +1304,23 @@ async def do_verify_code(code: str, password: str = ""):
 
     try:
         if not c.is_connected():
-            await c.connect()
+            await asyncio.wait_for(c.connect(), timeout=12)
         try:
             if code:
-                await c.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
+                await asyncio.wait_for(c.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash), timeout=15)
             elif password:
-                await c.sign_in(password=password)
+                await asyncio.wait_for(c.sign_in(password=password), timeout=15)
         except SessionPasswordNeededError:
             need_2fa = True
             if password:
-                await c.sign_in(password=password)
+                await asyncio.wait_for(c.sign_in(password=password), timeout=15)
             else:
                 auth_status = "رمز دومرحله‌ای (2FA) را وارد کنید."
                 return {"ok": True, "need_2fa": True, "msg": auth_status}
 
         need_2fa = False
         sess_str = c.session.save()
-        me = await c.get_me()
+        me = await asyncio.wait_for(c.get_me(), timeout=10)
         disp_name = (
             f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'last_name', '') or ''}".strip()
             or getattr(me, "username", "")
@@ -1578,7 +1625,7 @@ async def do_remote_join_all(link_raw: str):
 
 
 async def job_worker(job):
-    acc_key = job.get("acc_key") or ""
+    acc_key = norm_key(job.get("acc_key") or "")
     jid = str(job.get("id") or "")
     while job in jobs:
         if is_userbot_on(acc_key):
@@ -1598,24 +1645,37 @@ async def job_worker(job):
             save_state_disk()
             continue
 
+        acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
+        if not acc_obj or acc_obj.get("kicked") or not (acc_obj.get("session") or "").strip():
+            job["running"] = False
+            job["heal_state"] = "از اکانت خارج شده"
+            job["last_error"] = "نشست اکانت معتبر نیست یا کلید ثبت نشده است."
+            save_state_disk()
+            break
+
         try:
             if not await is_acc_logged_in(acc_key) or acc_key not in clients:
-                acc_obj = next((a for a in accounts if a.get("key") == acc_key), None)
-                if acc_obj and acc_obj.get("kicked"):
+                if acc_obj.get("kicked"):
                     job["running"] = False
                     job["heal_state"] = "از اکانت خارج شده"
                     job["last_error"] = "نشست اکانت معتبر نیست؛ دوباره وارد شوید."
                     save_state_disk()
-                    continue
+                    break
                 job["heal_state"] = "در حال اتصال مجدد..."
                 await asyncio.sleep(1.5)
                 continue
 
             c = clients[acc_key]
             try:
-                await c(UpdateStatusRequest(offline=False))
-            except Exception:
-                pass
+                await asyncio.wait_for(c(UpdateStatusRequest(offline=False)), timeout=8)
+            except Exception as st_err:
+                if _is_unregistered_key_error(st_err):
+                    _mark_kicked(acc_key, str(st_err))
+                    job["running"] = False
+                    job["heal_state"] = "از اکانت خارج شده"
+                    job["last_error"] = str(st_err)[:90]
+                    save_state_disk()
+                    break
 
             targets = job.get("targets") or []
             if not targets:
@@ -1632,12 +1692,12 @@ async def job_worker(job):
                 job["heal_state"] = "خطای مقصد"
                 save_state_disk()
                 continue
-            dst_entity = await c.get_entity(dst_peer)
+            dst_entity = await asyncio.wait_for(c.get_entity(dst_peer), timeout=12)
 
             mode = job.get("mode") or "spam"
             if mode == "forward":
                 src_entity, src_msg = await fetch_source_message(c, job.get("link") or "")
-                await c.forward_messages(dst_entity, src_msg.id, from_peer=src_entity)
+                await asyncio.wait_for(c.forward_messages(dst_entity, src_msg.id, from_peer=src_entity), timeout=12)
 
             elif mode == "reply":
                 _, msg_id = parse_msg_link(job.get("link") or "")
@@ -1651,13 +1711,13 @@ async def job_worker(job):
                 texts = job.get("texts") or []
                 txt = str(texts[job.get("m_idx", 0) % len(texts)])
                 job["m_idx"] = job.get("m_idx", 0) + 1
-                await c.send_message(dst_entity, txt, reply_to=reply_id)
+                await asyncio.wait_for(c.send_message(dst_entity, txt, reply_to=reply_id), timeout=12)
 
             else:
                 texts = job.get("texts") or []
                 txt = str(texts[job.get("m_idx", 0) % len(texts)])
                 job["m_idx"] = job.get("m_idx", 0) + 1
-                await c.send_message(dst_entity, txt)
+                await asyncio.wait_for(c.send_message(dst_entity, txt), timeout=12)
 
             job["ok"] = int(job.get("ok") or 0) + 1
             job["t_idx"] = job.get("t_idx", 0) + 1
@@ -1670,19 +1730,31 @@ async def job_worker(job):
             job["heal_state"] = f"انتظار {min(fw.seconds, 30)}s"
             add_log(f"Job #{jid} FloodWait {fw.seconds}s on {acc_label(acc_key)}")
             await asyncio.sleep(min(fw.seconds, 30))
-        except (AuthKeyUnregisteredError, UserDeactivatedError) as ke:
-            job["fail"] = int(job.get("fail") or 0) + 1
-            job["last_error"] = str(ke)[:90]
-            job["running"] = False
-            job["heal_state"] = "از اکانت خارج شده"
-            _mark_kicked(acc_key, str(ke))
-            save_state_disk()
         except Exception as e:
+            if _is_unregistered_key_error(e):
+                job["fail"] = int(job.get("fail") or 0) + 1
+                job["last_error"] = str(e)[:90]
+                job["running"] = False
+                job["heal_state"] = "از اکانت خارج شده"
+                _mark_kicked(acc_key, str(e))
+                save_state_disk()
+                break
             job["fail"] = int(job.get("fail") or 0) + 1
             job["t_idx"] = job.get("t_idx", 0) + 1
             job["last_error"] = str(e)[:90]
             job["heal_state"] = "تلاش مجدد پس از خطا"
             add_log(f"Job #{jid} error on {acc_label(acc_key)}: {e}")
+            try:
+                acc_sess = (acc_obj.get("session") or "").strip() if acc_obj else ""
+                if acc_sess and not (acc_obj and acc_obj.get("kicked")):
+                    await get_or_connect_client(acc_key, acc_sess, force_reconnect=True)
+            except Exception as re_err:
+                if _is_unregistered_key_error(re_err):
+                    _mark_kicked(acc_key, str(re_err))
+                    job["running"] = False
+                    job["heal_state"] = "از اکانت خارج شده"
+                    save_state_disk()
+                    break
             await asyncio.sleep(max(1.0, float(job.get("delay_sec") or 1.5)))
 
     active_job_tasks.pop(jid, None)
@@ -1760,14 +1832,18 @@ def api_del_account():
     if 0 <= idx < len(accounts):
         removed = accounts.pop(idx)
         rkey = removed.get("key", "")
-        clients.pop(rkey, None)
+        prev_c = clients.pop(rkey, None)
+        pend = pending_auth.pop(rkey, None)
+        if pend and pend.get("client"):
+            run_coro(_disconnect_client_safe(pend["client"]), timeout=8)
+        if prev_c:
+            run_coro(_disconnect_client_safe(prev_c), timeout=8)
         hooked_clients.discard(rkey)
-        pending_auth.pop(rkey, None)
         set_userbot_for_acc(rkey, False)
         if isinstance(userbot_data.get("account_owners"), dict):
             userbot_data["account_owners"].pop(rkey, None)
         save_userbot_disk()
-        jobs[:] = [j for j in jobs if j.get("acc_key") != rkey]
+        jobs[:] = [j for j in jobs if norm_key(j.get("acc_key") or "") != norm_key(rkey)]
         save_state_disk()
     active_acc_key = accounts[0]["key"] if accounts else ""
     auth_status = (
